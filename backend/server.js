@@ -63,7 +63,7 @@ Respond ONLY with a valid JSON object (no markdown, no explanation) in this exac
         "Authorization": `Bearer ${process.env.GROQ_API_KEY}`,
       },
       body: JSON.stringify({
-        model: "llama-3.3-70b-versatile",
+        model: "openai/gpt-oss-120b",
         messages: [
           { role: "system", content: "You are an ATS resume analyzer. You ONLY respond with valid JSON, nothing else." },
           { role: "user", content: prompt }
