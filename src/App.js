@@ -137,7 +137,7 @@ function Loader() {
 }
 
 async function callBackend(resumeText, jobDescription) {
-  const response = await fetch("https://resume-analyzer-1-rgua.onrender.com/analyze", {
+  const response = await fetch("https://resume-analyzer-b0qx.onrender.com/analyze", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ resumeText, jobDescription }),
