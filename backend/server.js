@@ -1,95 +1,127 @@
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
+import { callGroq, parseJSON } from "./llm.js";
+import { computeScore } from "./scoring.js";
 
 dotenv.config();
-
-console.log("Server started...");
-console.log("API KEY found:", process.env.GROQ_API_KEY ? "YES" : "NO — check your .env file");
+console.log("SERVER VERSION: guard-v2");
+console.log("API KEY found:", process.env.GROQ_API_KEY ? "YES" : "NO - check your .env file");
 
 const app = express();
 app.use(cors({
   origin: "https://resume-analyzer-two-pied.vercel.app",
   methods: ["POST", "OPTIONS"],
-  allowedHeaders: ["Content-Type"]
+  allowedHeaders: ["Content-Type"],
 }));
-app.options("/analyze", cors());
-app.use(express.json());
+app.use(express.json({ limit: "2mb" }));
 
-app.post("/analyze", async (req, res) => {
-  const { resumeText, jobDescription } = req.body;
-
-  if (!resumeText) {
-    return res.status(400).json({ error: "Resume text is required" });
-  }
-
-  const prompt = `You are an expert ATS (Applicant Tracking System) resume analyzer and career coach.
-
-Analyze the following resume against the job description provided.
-
-RESUME:
-${resumeText}
+// ---------- LLM helpers: the LLM READS text, code DECIDES the score ----------
+async function extractRequirements(jd) {
+  const out = await callGroq(
+    "You extract hiring requirements. Reply with ONLY JSON.",
+    `From this job description return:
+{"required_skills":[short lowercase terms like "python","sql"],"nice_to_have_skills":[...],
+"min_experience_years":<number, 0 if none>,"education":"none|diploma|bachelor|master|phd"}
 
 JOB DESCRIPTION:
-${jobDescription || "Not provided — do a general analysis."}
+${jd}`
+  );
+  const r = parseJSON(out);
+  r.required_skills = (r.required_skills || []).map((s) => String(s).toLowerCase());
+  r.nice_to_have_skills = (r.nice_to_have_skills || []).map((s) => String(s).toLowerCase());
+  return r;
+}
 
-Respond ONLY with a valid JSON object (no markdown, no explanation) in this exact structure:
-{
-  "ats_score": <number 0-100>,
-  "score_breakdown": {
-    "keyword_match": <0-25>,
-    "formatting": <0-25>,
-    "relevance": <0-25>,
-    "completeness": <0-25>
-  },
-  "matched_keywords": ["keyword1", "keyword2"],
-  "missing_keywords": ["keyword1", "keyword2"],
-  "strengths": ["strength1", "strength2"],
-  "improvements": ["improvement1", "improvement2"],
-  "improved_bullets": [
-    {
-      "original": "original bullet point from resume",
-      "improved": "rewritten version with stronger action verbs, metrics, impact"
-    }
-  ],
-  "summary": "2-3 sentence overall assessment"
-}`;
+async function extractFacts(resume) {
+  const out = await callGroq(
+    "You extract facts from resumes. Reply with ONLY JSON.",
+    `From this resume return:
+{"total_experience_years":<number of years of professional work experience, internships count half, projects/education do NOT count>,
+"highest_education":"none|diploma|bachelor|master|phd"}
+
+RESUME:
+${resume}`
+  );
+  return parseJSON(out);
+}
+
+async function explain(resume, jd, result) {
+  const out = await callGroq(
+    "You are an HR assistant. You EXPLAIN a score that is already computed; never change or invent scores. In improved_bullets, NEVER invent numbers, metrics or facts that are not in the resume; use placeholders like [X%] instead. Reply with ONLY JSON.",
+    `Verdict: ${result.verdict.label} (${result.total}/100)
+Parameters: ${JSON.stringify(result.parameters)}
+Matched skills: ${result.matched.join(", ")}
+Missing skills: ${result.missing.join(", ")}
+
+Return: {"summary":"2-3 sentences for a recruiter","strengths":[...],"improvements":[...],
+"improved_bullets":[{"original":"bullet from resume","improved":"stronger rewrite"}]}
+
+RESUME:
+${resume}
+
+JOB DESCRIPTION:
+${jd}`
+  );
+  const parsed = parseJSON(out);
+  // drop any rewritten bullet that contains a number not found in the resume
+  parsed.improved_bullets = (parsed.improved_bullets || []).filter((b) =>
+    (String(b.improved).match(/\d+(\.\d+)?/g) || []).every((n) => resume.includes(n))
+  );
+  return parsed;
+}
+
+// ---------- Routes ----------
+app.post("/analyze", async (req, res) => {
+  const { resumeText, jobDescription, requirements } = req.body;
+  if (!resumeText) return res.status(400).json({ error: "Resume text is required" });
+  if (!jobDescription) return res.status(400).json({ error: "Job description is required" });
 
   try {
-    const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${process.env.GROQ_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model: "openai/gpt-oss-120b",
-        messages: [
-          { role: "system", content: "You are an ATS resume analyzer. You ONLY respond with valid JSON, nothing else." },
-          { role: "user", content: prompt }
-        ],
-        temperature: 0,
-      }),
+    // requirements can be passed in by the frontend (reused when ranking many resumes)
+    const [req_, facts] = await Promise.all([
+      requirements ? Promise.resolve(requirements) : extractRequirements(jobDescription),
+      extractFacts(resumeText),
+    ]);
+    const result = computeScore(resumeText, jobDescription, req_, facts);
+
+    let text = { summary: "", strengths: [], improvements: [], improved_bullets: [] };
+    try { text = await explain(resumeText, jobDescription, result); }
+    catch (e) { console.error("Explain step failed (scores still returned):", e.message); }
+
+    res.json({
+      ats_score: result.total,
+      verdict: result.verdict,
+      parameters: result.parameters,
+      score_breakdown: result.legacyBreakdown,   // keeps your current UI working
+      matched_keywords: result.matched,
+      missing_keywords: result.missing,
+      requirements: req_,
+      ...text,
     });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      console.error("Groq API error:", data);
-      return res.status(500).json({ error: "Groq API error", details: data });
-    }
-
-    const raw = data.choices?.[0]?.message?.content || "";
-    console.log("Raw response:", raw);
-
-    const clean = raw.replace(/```json|```/g, "").trim();
-    const parsed = JSON.parse(clean);
-
-    res.json(parsed);
-
   } catch (err) {
     console.error("Server error:", err);
     res.status(500).json({ error: "Server error. Could not analyze resume." });
+  }
+});
+
+// Agentic JD generation: draft -> reviewer pass
+app.post("/generate-jd", async (req, res) => {
+  const { title, level, notes } = req.body;
+  if (!title) return res.status(400).json({ error: "Job title is required" });
+  try {
+    const draft = await callGroq(
+      "You are a senior recruiter. Write a concise job description with sections: Summary, Responsibilities, Required Skills, Nice-to-have, Experience, Education. Plain text.",
+      `Role: ${title}\nSeniority: ${level || "Mid"}\nNotes: ${notes || "none"}`
+    );
+    const final = await callGroq(
+      "You are an HR reviewer. Make the requirements specific and clear, and remove vague or biased wording. Do NOT invent quotas, KPIs, SLAs, test scores or numeric thresholds that were not in the draft, and keep experience requirements realistic for the seniority. Keep the same sections. Return only the final JD as plain text.",
+      draft
+    );
+    res.json({ jobDescription: final });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Could not generate job description." });
   }
 });
 
