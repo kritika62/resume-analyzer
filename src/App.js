@@ -1,6 +1,11 @@
 import { useState } from "react";
 import * as pdfjsLib from "pdfjs-dist";
+import RankPanel from "./RankPanel";
+import ResultTabs, { Loader } from "./ResultTabs"; // shared results view
 pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.js";
+
+// Local testing: set REACT_APP_API_URL=http://localhost:5000 in .env.local
+const API = process.env.REACT_APP_API_URL || "https://resume-analyzer-b0qx.onrender.com";
 
 const globalCSS = `
 @import url('https://fonts.googleapis.com/css2?family=Playfair+Display&family=Poppins:wght@300;400;500&display=swap');
@@ -53,7 +58,7 @@ body {
   margin-bottom: 10px;
 }
 
-textarea {
+textarea, input[type="text"], select {
   border-radius: 15px;
   border: 1px solid #333;
   padding: 12px;
@@ -64,7 +69,7 @@ textarea {
   font-size: 14px;
 }
 
-textarea:focus { border: 1px solid #e6ccff; }
+textarea:focus, input[type="text"]:focus, select:focus { border: 1px solid #e6ccff; }
 
 button {
   background: #e6ccff;
@@ -77,6 +82,7 @@ button {
 }
 
 button:hover { background: #f8c8dc; transform: scale(1.05); }
+button:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
 
 .tab-btn {
   background: transparent;
@@ -109,56 +115,33 @@ button:hover { background: #f8c8dc; transform: scale(1.05); }
 @keyframes spin { to { transform: rotate(360deg); } }
 `;
 
-function ScoreRing({ score }) {
-  const r = 54;
-  const circ = 2 * Math.PI * r;
-  const offset = circ - (score / 100) * circ;
-  const color = score >= 70 ? "#e6ccff" : score >= 40 ? "#fbbf24" : "#f87171";
-  return (
-    <svg width="140" height="140" viewBox="0 0 140 140">
-      <circle cx="70" cy="70" r={r} fill="none" stroke="#333" strokeWidth="10" />
-      <circle cx="70" cy="70" r={r} fill="none" stroke={color} strokeWidth="10"
-        strokeDasharray={circ} strokeDashoffset={offset} strokeLinecap="round"
-        style={{ transform: "rotate(-90deg)", transformOrigin: "70px 70px", transition: "stroke-dashoffset 1s ease" }}
-      />
-      <text x="70" y="65" textAnchor="middle" fill={color} fontSize="28" fontWeight="800">{score}</text>
-      <text x="70" y="85" textAnchor="middle" fill="#aaa" fontSize="11">/100</text>
-    </svg>
-  );
-}
-
-function Loader() {
-  return (
-    <div style={{ display: "flex", gap: 10, color: "#aaa", marginTop: 12 }}>
-      <div style={{ width: 20, height: 20, border: "2px solid #333", borderTop: "2px solid #e6ccff", borderRadius: "50%", animation: "spin 0.8s linear infinite" }} />
-      <span>Analyzing...</span>
-    </div>
-  );
-}
-
-async function callBackend(resumeText, jobDescription) {
-  const response = await fetch("https://resume-analyzer-b0qx.onrender.com/analyze", {
+// One helper for every backend call; surfaces the server's own error message.
+async function post(path, body) {
+  const response = await fetch(`${API}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ resumeText, jobDescription }),
+    body: JSON.stringify(body),
   });
-  if (!response.ok) throw new Error("API failed");
-  return await response.json();
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "Request failed");
+  return data;
 }
 
 async function extractTextFromPDF(file) {
   const reader = new FileReader();
   return new Promise((resolve, reject) => {
     reader.onload = async function () {
-      const typedArray = new Uint8Array(this.result);
-      const pdf = await pdfjsLib.getDocument(typedArray).promise;
-      let text = "";
-      for (let i = 1; i <= pdf.numPages; i++) {
-        const page = await pdf.getPage(i);
-        const content = await page.getTextContent();
-        text += content.items.map(item => item.str).join(" ") + "\n";
-      }
-      resolve(text);
+      try {
+        const typedArray = new Uint8Array(this.result);
+        const pdf = await pdfjsLib.getDocument(typedArray).promise;
+        let text = "";
+        for (let i = 1; i <= pdf.numPages; i++) {
+          const page = await pdf.getPage(i);
+          const content = await page.getTextContent();
+          text += content.items.map(item => item.str).join(" ") + "\n";
+        }
+        resolve(text);
+      } catch (e) { reject(e); }
     };
     reader.onerror = reject;
     reader.readAsArrayBuffer(file);
@@ -179,30 +162,54 @@ export default function App() {
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [tab, setTab] = useState("score");
+  const [mode, setMode] = useState("single"); // NEW: "single" | "rank"
+
+  // AI job-description generator
+  const [showGen, setShowGen] = useState(false);
+  const [genTitle, setGenTitle] = useState("");
+  const [genLevel, setGenLevel] = useState("Mid");
+  const [genNotes, setGenNotes] = useState("");
+  const [genLoading, setGenLoading] = useState(false);
 
   const handleFileUpload = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
-    if (file.type === "application/pdf") {
-      const text = await extractTextFromPDF(file);
-      setResumeText(text);
-    } else {
-      const reader = new FileReader();
-      reader.onload = (ev) => setResumeText(ev.target.result);
-      reader.readAsText(file);
+    setError("");
+    try {
+      if (file.type === "application/pdf") {
+        setResumeText(await extractTextFromPDF(file));
+      } else {
+        const reader = new FileReader();
+        reader.onload = (ev) => setResumeText(ev.target.result);
+        reader.readAsText(file);
+      }
+    } catch {
+      setError("Could not read that file. Try a text-based PDF or paste the resume.");
     }
   };
 
+  const generateJD = async () => {
+    if (!genTitle.trim()) { setError("Enter a job title to generate a JD"); return; }
+    setGenLoading(true); setError("");
+    try {
+      const data = await post("/generate-jd", { title: genTitle, level: genLevel, notes: genNotes });
+      setJobDesc(data.jobDescription);
+      setShowGen(false);
+    } catch (e) {
+      setError(e.message);
+    }
+    setGenLoading(false);
+  };
+
   const analyze = async () => {
-    if (!resumeText.trim()) { setError("Please add resume"); return; }
+    if (!resumeText.trim()) { setError("Please add a resume"); return; }
+    if (!jobDesc.trim()) { setError("Please add or generate a job description"); return; }
     setLoading(true); setError(""); setResult(null);
     try {
-      const data = await callBackend(resumeText, jobDesc);
+      const data = await post("/analyze", { resumeText, jobDescription: jobDesc });
       setResult(data);
-      setTab("score");
-    } catch {
-      setError("Analysis failed. Is the server running?");
+    } catch (e) {
+      setError(e.message || "Analysis failed. Is the server running?");
     }
     setLoading(false);
   };
@@ -227,130 +234,68 @@ export default function App() {
 
         <div style={{ background: "#0f0f14", color: "white", padding: 35, borderRadius: 30, boxShadow: "0 15px 40px rgba(0,0,0,0.3)", marginTop: 20, width: "100%", maxWidth: "600px" }}>
 
-          {/* Upload */}
-          <label style={{ display: "inline-block", padding: "10px 15px", background: "#e6ccff", borderRadius: 15, cursor: "pointer", marginBottom: 12, color: "#1a1a22" }}>
-            Upload Resume 
-            <input type="file" accept=".pdf,.txt" onChange={handleFileUpload} hidden />
-          </label>
+          {/* NEW: mode toggle */}
+          <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
+            <button className={`tab-btn ${mode === "single" ? "active" : ""}`} onClick={() => { setMode("single"); setError(""); }}>Single resume</button>
+            <button className={`tab-btn ${mode === "rank" ? "active" : ""}`} onClick={() => { setMode("rank"); setError(""); }}>Rank multiple</button>
+          </div>
 
-          <textarea placeholder="Paste resume..." value={resumeText} onChange={(e) => setResumeText(e.target.value)} style={{ width: "100%", height: 100, marginBottom: 12 }} />
-          <textarea placeholder="Paste job description (optional)..." value={jobDesc} onChange={(e) => setJobDesc(e.target.value)} style={{ width: "100%", height: 100, marginBottom: 12 }} />
+          {/* Upload + resume text: single mode only */}
+          {mode === "single" && (
+            <>
+              <label style={{ display: "inline-block", padding: "10px 15px", background: "#e6ccff", borderRadius: 15, cursor: "pointer", marginBottom: 12, color: "#1a1a22" }}>
+                Upload Resume
+                <input type="file" accept=".pdf,.txt" onChange={handleFileUpload} hidden />
+              </label>
 
-          <button onClick={analyze}>Analyze ✧･ﾟ</button>
+              <textarea placeholder="Paste resume..." value={resumeText} onChange={(e) => setResumeText(e.target.value)} style={{ width: "100%", height: 100, marginBottom: 12 }} />
+            </>
+          )}
 
-          {loading && <Loader />}
-          {error && <p style={{ color: "#f87171", marginTop: 10 }}>{error}</p>}
+          {/* Job description: paste OR generate with AI (shared by both modes) */}
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+            <span style={{ color: "#aaa", fontSize: 13 }}>Job description (required)</span>
+            <button className="tab-btn" onClick={() => setShowGen(!showGen)}>
+              {showGen ? "Close" : "✨ Generate with AI"}
+            </button>
+          </div>
 
-          {/* Results */}
-          {result && (
-            <div style={{ marginTop: 20 }}>
-
-              {/* Tabs */}
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>
-                {["score", "keywords", "bullets", "feedback"].map(t => (
-                  <button key={t} className={`tab-btn ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
-                    {t === "score" && "✨ Score"}
-                    {t === "keywords" && "🔍 Keywords"}
-                    {t === "bullets" && "✏️ Bullets"}
-                    {t === "feedback" && "💬 Feedback"}
-                  </button>
-                ))}
-              </div>
-
-              {/* Score Tab */}
-              {tab === "score" && (
-                <div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 20, flexWrap: "wrap" }}>
-                    <ScoreRing score={result.ats_score} />
-                    <div>
-                      <p style={{ color: "#e6ccff", fontWeight: 500, marginBottom: 6 }}>
-                        {result.ats_score >= 70 ? "Strong resume ✅" : result.ats_score >= 40 ? "Needs some work ⚠️" : "Needs major work ❌"}
-                      </p>
-                      <p style={{ color: "#aaa", fontSize: 13, lineHeight: 1.6 }}>{result.summary}</p>
-                    </div>
-                  </div>
-
-                  {result.score_breakdown && (
-                    <div style={card}>
-                      <p style={{ color: "#e6ccff", marginBottom: 12, fontWeight: 500 }}>Score breakdown</p>
-                      {Object.entries(result.score_breakdown).map(([k, v]) => (
-                        <div key={k} style={{ marginBottom: 10 }}>
-                          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, marginBottom: 4 }}>
-                            <span style={{ textTransform: "capitalize" }}>{k.replace(/_/g, " ")}</span>
-                            <span style={{ color: "#e6ccff" }}>{v}/25</span>
-                          </div>
-                          <div style={{ height: 6, background: "#2a2a35", borderRadius: 3 }}>
-                            <div style={{ height: "100%", width: `${(v / 25) * 100}%`, background: "linear-gradient(90deg, #e6ccff, #f8c8dc)", borderRadius: 3, transition: "width 1s ease" }} />
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Keywords Tab */}
-              {tab === "keywords" && (
-                <div>
-                  <div style={card}>
-                    <p style={{ color: "#6ee7b7", marginBottom: 10, fontWeight: 500 }}>✅ Matched keywords</p>
-                    <div>
-                      {result.matched_keywords?.length ? result.matched_keywords.map((kw, i) => (
-                        <span key={i} className="keyword-tag" style={{ background: "#6ee7b722", color: "#6ee7b7", border: "1px solid #6ee7b755" }}>{kw}</span>
-                      )) : <p style={{ color: "#aaa", fontSize: 13 }}>No job description provided</p>}
-                    </div>
-                  </div>
-                  <div style={card}>
-                    <p style={{ color: "#f87171", marginBottom: 10, fontWeight: 500 }}>❌ Missing keywords</p>
-                    <div>
-                      {result.missing_keywords?.length ? result.missing_keywords.map((kw, i) => (
-                        <span key={i} className="keyword-tag" style={{ background: "#f8717122", color: "#f87171", border: "1px solid #f8717155" }}>{kw}</span>
-                      )) : <p style={{ color: "#aaa", fontSize: 13 }}>None missing</p>}
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* Bullets Tab */}
-              {tab === "bullets" && (
-                <div>
-                  {result.improved_bullets?.map((b, i) => (
-                    <div key={i} style={card}>
-                      <p style={{ color: "#aaa", fontSize: 12, marginBottom: 4 }}>ORIGINAL</p>
-                      <p style={{ fontSize: 13, color: "#ccc", lineHeight: 1.6, marginBottom: 10 }}>{b.original}</p>
-                      <div style={{ height: 1, background: "#2a2a35", margin: "10px 0" }} />
-                      <p style={{ color: "#e6ccff", fontSize: 12, marginBottom: 4 }}>IMPROVED ✨</p>
-                      <p style={{ fontSize: 13, color: "white", lineHeight: 1.6 }}>{b.improved}</p>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Feedback Tab */}
-              {tab === "feedback" && (
-                <div>
-                  <div style={card}>
-                    <p style={{ color: "#6ee7b7", marginBottom: 12, fontWeight: 500 }}>💪 Strengths</p>
-                    {result.strengths?.map((s, i) => (
-                      <div key={i} style={{ display: "flex", gap: 8, marginBottom: 10, alignItems: "flex-start" }}>
-                        <span style={{ color: "#6ee7b7" }}>→</span>
-                        <p style={{ fontSize: 13, lineHeight: 1.6, color: "#ccc" }}>{s}</p>
-                      </div>
-                    ))}
-                  </div>
-                  <div style={card}>
-                    <p style={{ color: "#fbbf24", marginBottom: 12, fontWeight: 500 }}>🔧 Improvements</p>
-                    {result.improvements?.map((s, i) => (
-                      <div key={i} style={{ display: "flex", gap: 8, marginBottom: 10, alignItems: "flex-start" }}>
-                        <span style={{ color: "#fbbf24" }}>→</span>
-                        <p style={{ fontSize: 13, lineHeight: 1.6, color: "#ccc" }}>{s}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
+          {showGen && (
+            <div style={{ ...card, marginTop: 0, marginBottom: 12 }}>
+              <input type="text" placeholder="Job title (e.g. Data Analyst)" value={genTitle} onChange={(e) => setGenTitle(e.target.value)} style={{ width: "100%", marginBottom: 10 }} />
+              <select value={genLevel} onChange={(e) => setGenLevel(e.target.value)} style={{ width: "100%", marginBottom: 10 }}>
+                {["Intern", "Junior", "Mid", "Senior", "Lead"].map(l => <option key={l} value={l}>{l}</option>)}
+              </select>
+              <input type="text" placeholder="Extra notes (tech stack, domain...)" value={genNotes} onChange={(e) => setGenNotes(e.target.value)} style={{ width: "100%", marginBottom: 10 }} />
+              <button onClick={generateJD} disabled={genLoading}>{genLoading ? "Generating..." : "Generate JD"}</button>
             </div>
+          )}
+
+          <textarea placeholder="Paste a job description, or generate one above (you can edit it)..." value={jobDesc} onChange={(e) => setJobDesc(e.target.value)} style={{ width: "100%", height: 140, marginBottom: 12 }} />
+
+          {/* MOVED UP: error now shows in both modes */}
+          {error && <p style={{ color: "#f87171", marginTop: 10, marginBottom: 10 }}>{error}</p>}
+
+          {/* Ranking mode: always mounted, only hidden, so uploaded files and results survive switching modes */}
+          <div style={{ display: mode === "rank" ? "block" : "none" }}>
+            <RankPanel
+              jobDesc={jobDesc}
+              post={post}
+              extractText={extractTextFromPDF}
+              card={card}
+              setError={setError}
+            />
+          </div>
+
+          {/* Single-resume mode: button + loader + results */}
+          {mode === "single" && (
+            <>
+              <button onClick={analyze} disabled={loading}>Analyze ✧･ﾟ</button>
+
+              {loading && <Loader text="Analyzing..." />}
+
+              {result && <ResultTabs result={result} />}
+            </>
           )}
         </div>
       </div>

@@ -8,7 +8,12 @@ export const WEIGHTS = {
   "Contact & formatting": 5,
 };
 export const FIT_AT = 70, BORDERLINE_AT = 50, MIN_SKILL_RATIO = 0.5;
+export const CAP_SCORE = 49;          // headline score can't exceed this if a hard requirement fails
+export const YEARS_TOLERANCE = 0.25;  // an AI reading of 3.9 yrs vs 4 required still passes. Set to 0 for strict.
+
 const EDU_RANK = { none: 0, diploma: 1, bachelor: 2, master: 3, phd: 4 };
+const EDU_LABEL = { none: "no degree", diploma: "diploma", bachelor: "bachelor's", master: "master's", phd: "PhD" };
+const eduKey = (x) => (String(x || "none").toLowerCase() in EDU_RANK ? String(x || "none").toLowerCase() : "none");
 
 // canonical skill -> other spellings that count as the same skill
 const ALIASES = {
@@ -48,6 +53,7 @@ function similarity(a, b) {
 }
 
 const clamp = (x) => Math.max(0, Math.min(1, x));
+const fmtYears = (n) => `${+n.toFixed(1)} ${+n.toFixed(1) === 1 ? "yr" : "yrs"}`;
 
 // req   = { required_skills, nice_to_have_skills, min_experience_years, education }   (from the JD)
 // facts = { total_experience_years, highest_education }                                (from the resume)
@@ -60,8 +66,10 @@ export function computeScore(resumeText, jdText, req, facts) {
   const sim = similarity(jdText, resumeText);
   const years = Number(facts.total_experience_years) || 0;
   const needYears = Number(req.min_experience_years) || 0;
-  const haveEdu = EDU_RANK[facts.highest_education] ?? 0;
-  const needEdu = EDU_RANK[req.education] ?? 0;
+  const haveEduKey = eduKey(facts.highest_education);
+  const needEduKey = eduKey(req.education);
+  const haveEdu = EDU_RANK[haveEduKey];
+  const needEdu = EDU_RANK[needEduKey];
 
   const core = [/\b(experience|employment)\b/i, /\beducation\b/i, /\bskills\b/i].filter((r) => r.test(resumeText)).length;
   const extra = /\b(projects|summary|objective|certifications?)\b/i.test(resumeText);
@@ -85,17 +93,59 @@ export function computeScore(resumeText, jdText, req, facts) {
     name, weight: WEIGHTS[name], score: +score.toFixed(2),
     points: +(score * WEIGHTS[name]).toFixed(1), detail,
   }));
-  const total = +parameters.reduce((s, p) => s + p.points, 0).toFixed(1);
+  // "match before requirements": how well the resume matches, ignoring the pass/fail checks
+  const rawTotal = +parameters.reduce((s, p) => s + p.points, 0).toFixed(1);
+
+  // ---------- Step 1: eligibility (pass/fail, runs before the verdict) ----------
+  const failures = [];
+  if (nReq > 0 && ratio < MIN_SKILL_RATIO) {
+    const minNeeded = Math.ceil(nReq * MIN_SKILL_RATIO);
+    failures.push({
+      check: "Skills",
+      found: `${matched.length} of ${nReq}`,
+      required: `at least ${minNeeded} of ${nReq}`,
+      message: `Skills: ${matched.length} of ${nReq} required skills found, at least ${minNeeded} needed`,
+    });
+  }
+  if (needYears > 0 && years + YEARS_TOLERANCE < needYears) {
+    failures.push({
+      check: "Experience",
+      found: fmtYears(years),
+      required: fmtYears(needYears),
+      message: `Experience: ${fmtYears(years)} found, ${fmtYears(needYears)} required`,
+    });
+  }
+  if (haveEdu < needEdu) {
+    failures.push({
+      check: "Education",
+      found: EDU_LABEL[haveEduKey],
+      required: EDU_LABEL[needEduKey],
+      message: `Education: ${EDU_LABEL[haveEduKey]} found, ${EDU_LABEL[needEduKey]} required`,
+    });
+  }
+  const eligible = failures.length === 0;
+
+  // ---------- Step 2: headline score + verdict ----------
+  // If a hard requirement fails, the headline score can't go above CAP_SCORE.
+  // rawTotal is still returned so the UI can show "match before requirements".
+  const total = eligible ? rawTotal : Math.min(rawTotal, CAP_SCORE);
+  const capped = !eligible && rawTotal > CAP_SCORE;
 
   let label, reason;
-  if (ratio < MIN_SKILL_RATIO) [label, reason] = ["Not a fit", "Fewer than half of the required skills were found."];
-  else if (total >= FIT_AT) [label, reason] = ["Fit", "Strong match across skills, experience and relevance."];
+  if (!eligible) {
+    label = "Not a fit";
+    reason = `Does not meet minimum requirements. ${failures.map((f) => f.message).join("; ")}.`;
+  } else if (total >= FIT_AT) [label, reason] = ["Fit", "Strong match across skills, experience and relevance."];
   else if (total >= BORDERLINE_AT) [label, reason] = ["Borderline", "Partial match - worth a manual review."];
   else [label, reason] = ["Not a fit", "Overall score is below the shortlisting threshold."];
 
   const pt = (n) => parts[n][0];
   return {
-    total, verdict: { label, reason }, parameters, matched, missing,
+    total,                 // headline ATS score (capped if ineligible)
+    rawTotal,              // uncapped "match before requirements"
+    capped,                // true when the cap actually lowered the score
+    eligibility: { passed: eligible, failures },
+    verdict: { label, reason }, parameters, matched, missing,
     // same 4 buckets (each /25) your current UI already shows
     legacyBreakdown: {
       keyword_match: Math.round(pt("Skills match") * 25),

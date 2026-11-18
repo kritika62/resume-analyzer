@@ -3,18 +3,18 @@ import cors from "cors";
 import dotenv from "dotenv";
 import { callGroq, parseJSON } from "./llm.js";
 import { computeScore } from "./scoring.js";
-
+import { mapLimit, sortAndRank, explainGap } from "./Ranking.js";
 dotenv.config();
-console.log("SERVER VERSION: guard-v2");
+console.log("SERVER VERSION: guard-v2 + rank-v2 (eligibility + cap)");
 console.log("API KEY found:", process.env.GROQ_API_KEY ? "YES" : "NO - check your .env file");
 
 const app = express();
 app.use(cors({
-  origin: "https://resume-analyzer-two-pied.vercel.app",
+  origin: ["https://resume-analyzer-two-pied.vercel.app", "http://localhost:3000"],
   methods: ["POST", "OPTIONS"],
   allowedHeaders: ["Content-Type"],
 }));
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "10mb" })); // many resumes in one request need more room
 
 // ---------- LLM helpers: the LLM READS text, code DECIDES the score ----------
 async function extractRequirements(jd) {
@@ -23,6 +23,9 @@ async function extractRequirements(jd) {
     `From this job description return:
 {"required_skills":[short lowercase terms like "python","sql"],"nice_to_have_skills":[...],
 "min_experience_years":<number, 0 if none>,"education":"none|diploma|bachelor|master|phd"}
+
+Rules for "education": if the JD accepts several levels (e.g. "bachelor's or master's"), return the LOWEST accepted level. If it names only one level (e.g. "master's" or "MBA"), return that level.
+Rules for "min_experience_years": if the JD gives a range (e.g. "3-5 years"), return the lowest number.
 
 JOB DESCRIPTION:
 ${jd}`
@@ -47,9 +50,11 @@ ${resume}`
 }
 
 async function explain(resume, jd, result) {
+  const failures = result.eligibility.failures.map((f) => f.message);
   const out = await callGroq(
     "You are an HR assistant. You EXPLAIN a score that is already computed; never change or invent scores. In improved_bullets, NEVER invent numbers, metrics or facts that are not in the resume; use placeholders like [X%] instead. Reply with ONLY JSON.",
-    `Verdict: ${result.verdict.label} (${result.total}/100)
+    `Verdict: ${result.verdict.label} (headline score ${result.total}/100${result.capped ? `, capped from ${result.rawTotal} because a minimum requirement is not met` : ""})
+${failures.length ? `Minimum requirements NOT met: ${failures.join("; ")}. The summary must state these clearly.` : "All minimum requirements are met."}
 Parameters: ${JSON.stringify(result.parameters)}
 Matched skills: ${result.matched.join(", ")}
 Missing skills: ${result.missing.join(", ")}
@@ -90,18 +95,86 @@ app.post("/analyze", async (req, res) => {
     catch (e) { console.error("Explain step failed (scores still returned):", e.message); }
 
     res.json({
-      ats_score: result.total,
+      ats_score: result.total,                  // headline score (capped if a requirement fails)
+      raw_score: result.rawTotal,               // "match before requirements"
+      score_capped: result.capped,              // true when the cap lowered the score
+      eligibility: result.eligibility,          // { passed, failures: [{check, found, required, message}] }
       verdict: result.verdict,
       parameters: result.parameters,
-      score_breakdown: result.legacyBreakdown,   // keeps your current UI working
+      score_breakdown: result.legacyBreakdown,  // keeps your current UI working
       matched_keywords: result.matched,
       missing_keywords: result.missing,
       requirements: req_,
+      facts,
       ...text,
     });
   } catch (err) {
     console.error("Server error:", err);
     res.status(500).json({ error: "Server error. Could not analyze resume." });
+  }
+});
+
+// Rank many resumes against ONE job description
+const MAX_RESUMES = 20;
+
+app.post("/rank", async (req, res) => {
+  const { jobDescription, resumes, requirements } = req.body;
+  if (!jobDescription) return res.status(400).json({ error: "Job description is required" });
+  if (!Array.isArray(resumes) || resumes.length < 1)
+    return res.status(400).json({ error: "Add at least one resume" });
+  if (resumes.length > MAX_RESUMES)
+    return res.status(400).json({ error: `Max ${MAX_RESUMES} resumes at a time` });
+
+  try {
+    // Requirements are extracted ONCE, so every resume is judged by the same yardstick
+    const req_ = requirements || (await extractRequirements(jobDescription));
+
+    // Score 3 resumes at a time (protects the Groq rate limit)
+    const outcomes = await mapLimit(resumes, 3, async (item) => {
+      const name = String(item?.name || "resume");
+      const text = String(item?.text || "");
+      try {
+        if (!text.trim()) throw new Error("No readable text (scanned/image PDF?)");
+        const facts = await extractFacts(text);
+        const r = computeScore(text, jobDescription, req_, facts);
+        return {
+          ok: true,
+          data: {
+            name,
+            ats_score: r.total,
+            raw_score: r.rawTotal,
+            score_capped: r.capped,
+            eligibility: r.eligibility,
+            verdict: r.verdict,
+            parameters: r.parameters,
+            matched_keywords: r.matched,
+            missing_keywords: r.missing,
+            facts,
+          },
+        };
+      } catch (e) {
+        // one bad resume must not stop the batch
+        console.error(`Rank failed for ${name}:`, e.message);
+        return {
+          ok: false,
+          name,
+          reason: e.message.startsWith("No readable") ? e.message : "Could not analyze this resume",
+        };
+      }
+    });
+
+    const ranked = sortAndRank(outcomes.filter((o) => o.ok).map((o) => o.data));
+    const failed = outcomes.filter((o) => !o.ok).map((o) => ({ name: o.name, reason: o.reason }));
+
+    res.json({
+      ranked,
+      failed,
+      requirements: req_,
+      why: ranked.length > 1 ? explainGap(ranked[0], ranked[1]) : "",
+    });
+  } catch (err) {
+    console.error("Rank error:", err);
+    res.status(500).json({ error: "Server error. Could not rank resumes." });
   }
 });
 
